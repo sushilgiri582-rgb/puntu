@@ -45,7 +45,7 @@ export function RoadTripPanel({
   return (
     <aside
       aria-label="In-car road trip navigation and camera panel"
-      className="fixed top-[62px] right-4 sm:right-7 z-20 w-[min(336px,92vw)] pointer-events-auto"
+      className="fixed top-[76px] sm:top-[82px] right-4 sm:right-7 z-20 w-[min(336px,92vw)] pointer-events-auto"
     >
       <div className="rounded-xl bg-[#070d1a]/92 border border-white/15 shadow-2xl overflow-hidden text-slate-100">
         {/* Top Strip */}

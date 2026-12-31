@@ -87,6 +87,39 @@ type ClipId = keyof typeof ANNOUNCEMENTS;
 const wavCache = new Map<ClipId, Buffer>();
 const inflight = new Map<ClipId, Promise<Buffer>>();
 
+// Circuit breaker for Free Tier 429 rate limits so we never hammer the API or spam console errors.
+let ttsQuotaCooldownUntil = 0;
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /429|rate limit|quota|resource_exhausted/i.test(msg);
+}
+
+function isTtsAvailable(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY) && Date.now() >= ttsQuotaCooldownUntil;
+}
+
+function recordQuotaCooldown(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  // Parse "retry in 17h55m" style messages when provided, capped at 24h; default 15 min
+  let cooldownMs = 15 * 60 * 1000;
+  const hMatch = msg.match(/(\d+)\s*h/i);
+  const mMatch = msg.match(/(\d+)\s*m/i);
+  if (hMatch || mMatch) {
+    const hrs = hMatch ? Number(hMatch[1]) : 0;
+    const mins = mMatch ? Number(mMatch[1]) : 0;
+    const parsed = (hrs * 60 + mins) * 60 * 1000;
+    if (parsed > 0) cooldownMs = Math.min(parsed, 24 * 60 * 60 * 1000);
+  }
+  const alreadyPaused = Date.now() < ttsQuotaCooldownUntil;
+  ttsQuotaCooldownUntil = Date.now() + cooldownMs;
+  if (!alreadyPaused) {
+    console.warn(
+      `[TTS] Daily quota reached; pausing remote voice synthesis for ~${Math.max(1, Math.round(cooldownMs / 60000))} min and falling back to chimes + captions.`,
+    );
+  }
+}
+
 async function synthesizeClip(clipId: ClipId): Promise<Buffer> {
   const cached = wavCache.get(clipId);
   if (cached) return cached;
@@ -264,14 +297,16 @@ async function startServer() {
       text: v.text,
       speaker: v.speaker,
     }));
-    res.json({ items });
+    res.json({
+      available: isTtsAvailable(),
+      quotaPaused: Date.now() < ttsQuotaCooldownUntil,
+      items,
+    });
   });
 
   app.post('/api/tts/speak', async (req, res) => {
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: 'Speech synthesis is unavailable because no API key is configured on the server.',
-      });
+      res.status(204).end();
       return;
     }
 
@@ -287,15 +322,36 @@ async function startServer() {
       return;
     }
 
+    const cacheKey = `${rawRole}:${rawText}`;
+    const cached = dynamicWavCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(cached);
+      return;
+    }
+
+    if (!isTtsAvailable()) {
+      res.setHeader('X-TTS-Fallback', 'quota');
+      res.status(204).end();
+      return;
+    }
+
     try {
       const wav = await synthesizeDynamicSpeech(rawText, rawRole as SpeechRole);
       res.setHeader('Content-Type', 'audio/wav');
       res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(wav);
     } catch (err) {
+      if (isQuotaError(err)) {
+        recordQuotaCooldown(err);
+        res.setHeader('X-TTS-Fallback', 'quota');
+        res.status(204).end();
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Speech synthesis failed.';
-      console.error('[TTS] Dynamic speak error:', message);
-      res.status(502).json({ error: message });
+      console.warn('[TTS] Dynamic speak fallback:', message);
+      res.status(204).end();
     }
   });
 
@@ -306,9 +362,21 @@ async function startServer() {
       return;
     }
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: 'Speech synthesis is unavailable because no API key is configured on the server.',
-      });
+      res.status(204).end();
+      return;
+    }
+
+    const cached = wavCache.get(clipId as ClipId);
+    if (cached) {
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(cached);
+      return;
+    }
+
+    if (!isTtsAvailable()) {
+      res.setHeader('X-TTS-Fallback', 'quota');
+      res.status(204).end();
       return;
     }
 
@@ -318,9 +386,15 @@ async function startServer() {
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(wav);
     } catch (err) {
+      if (isQuotaError(err)) {
+        recordQuotaCooldown(err);
+        res.setHeader('X-TTS-Fallback', 'quota');
+        res.status(204).end();
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Speech synthesis failed.';
-      console.error(`[TTS] Error generating ${clipId}:`, message);
-      res.status(502).json({ error: message });
+      console.warn(`[TTS] Clip fallback (${clipId}):`, message);
+      res.status(204).end();
     }
   });
 

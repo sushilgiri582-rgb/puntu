@@ -27,6 +27,13 @@ import {
 } from './models';
 import { buildRealisticCarCabin, RealisticCarRig } from './carInterior';
 import { buildWaterPlane, WaterRig } from './shaders';
+import { buildTiaDepartureSequence, TiaDepartureRig } from './tiaDeparture';
+import {
+  buildTransitPavilion,
+  buildVermillionArrivalStory,
+  TransitPavilionRig,
+  VermillionArrivalRig,
+} from './transitStory';
 import { TextureBundle3D } from './textures';
 
 export interface WalkerAgent {
@@ -64,6 +71,10 @@ export interface AirportWorld {
   warningLights?: THREE.Mesh[];
   snow?: THREE.Points;
   aurora?: THREE.Mesh;
+  tiaDeparture?: TiaDepartureRig;
+  transitPavilion?: TransitPavilionRig;
+  pashupatinathMarker?: THREE.Group;
+  everestMarker?: THREE.Group;
 }
 
 export interface WorldBundle {
@@ -88,6 +99,7 @@ export interface WorldBundle {
     portalLight: THREE.PointLight;
     goldenRays: THREE.Mesh;
     snow: THREE.Points;
+    arrivalStory: VermillionArrivalRig;
   };
   celebration: {
     group: THREE.Group;
@@ -230,9 +242,9 @@ function addCommonAirfield(
   ground.receiveShadow = true;
   group.add(ground);
 
-  // Wet-reflective PBR concrete apron
+  // Wet-reflective PBR concrete apron (widened for generous vehicle & aircraft separation)
   const apron = new THREE.Mesh(
-    new THREE.PlaneGeometry(196, 66),
+    new THREE.PlaneGeometry(216, 76),
     new THREE.MeshStandardMaterial({
       map: tex.apron,
       roughnessMap: tex.apronRough,
@@ -243,7 +255,7 @@ function addCommonAirfield(
     }),
   );
   apron.rotation.x = -Math.PI / 2;
-  apron.position.set(0, 0.03, -8);
+  apron.position.set(0, 0.03, -10);
   apron.receiveShadow = true;
   group.add(apron);
 
@@ -432,56 +444,61 @@ function populateGroundOps(
   staff: THREE.Group[];
 } {
   const buses: VehicleAgent[] = [];
-  for (let i = 0; i < 3; i++) {
+  // Two wide, well-separated bus lanes behind Stand 2 nose (no clumping or wing clipping)
+  for (let i = 0; i < 2; i++) {
     const bus = buildAirportBus(busAccent, tex.glowSprite);
-    const z = -19 + i * 2.3;
-    bus.position.set(-40 + i * 38, 0, z);
+    const z = i === 0 ? -21.0 : -26.0;
+    bus.position.set(i === 0 ? -58 : 42, 0, z);
     bus.rotation.y = Math.PI / 2;
     group.add(bus);
     buses.push({
       obj: bus,
-      x0: -84,
-      x1: 84,
+      x0: -88,
+      x1: 88,
       z,
-      speed: 5.8 + i * 1.4,
-      phase: i * 0.33,
+      speed: 4.8 + i * 1.1,
+      phase: i * 0.48,
     });
   }
 
   const baggageTrains: VehicleAgent[] = [];
+  // Split left/right baggage tug lanes so trains never cut across the parked hero fuselage
   for (let i = 0; i < 2; i++) {
     const tr = buildBaggageTrain();
-    const z = -12 - i * 4.5;
-    tr.position.set(18 - i * 52, 0, z);
+    const z = -15.8;
+    const x0 = i === 0 ? -78 : 22;
+    const x1 = i === 0 ? -22 : 78;
+    tr.position.set(i === 0 ? -52 : 52, 0, z);
     tr.rotation.y = i % 2 === 0 ? Math.PI / 2 : -Math.PI / 2;
     group.add(tr);
     baggageTrains.push({
       obj: tr,
-      x0: -76,
-      x1: 76,
+      x0,
+      x1,
       z,
-      speed: 4.3 + i * 0.9,
-      phase: i * 0.5,
+      speed: 3.6 + i * 0.7,
+      phase: i * 0.42,
     });
   }
 
-  // Realistic parked servicing vehicles beside Stand 2
+  // Spaced servicing vehicles parked neatly beside outer wingtip pads (clear of Stand 2 markings)
   const tanker = buildFuelTanker();
-  tanker.position.set(11.5, 0, -2.2);
-  tanker.rotation.y = -0.35;
+  tanker.position.set(19.5, 0, -4.5);
+  tanker.rotation.y = -0.16;
   group.add(tanker);
 
   const catering = buildCateringTruck(busAccent);
-  catering.position.set(-10.8, 0, -9.5);
-  catering.rotation.y = Math.PI * 0.42;
+  catering.position.set(-18.5, 0, -10.5);
+  catering.rotation.y = Math.PI * 0.5;
   group.add(catering);
 
   const walkers: WalkerAgent[] = [];
   for (let i = 0; i < passengerCount; i++) {
     const p = buildHuman('passenger', i);
-    const z = -26 + (i % 4) * 1.9;
-    const x0 = -60;
-    const x1 = 60;
+    // Keep walkers cleanly on the terminal sidewalk strip behind vehicle lanes
+    const z = -29.2 - (i % 2) * 1.8;
+    const x0 = -56;
+    const x1 = 56;
     p.position.set(THREE.MathUtils.lerp(x0, x1, Math.random()), 0, z);
     p.rotation.y = i % 2 === 0 ? Math.PI / 2 : -Math.PI / 2;
     group.add(p);
@@ -490,16 +507,16 @@ function populateGroundOps(
       x0,
       x1,
       z,
-      speed: (1.5 + Math.random() * 1.1) * (i % 2 === 0 ? 1 : -1),
+      speed: (1.35 + Math.random() * 0.8) * (i % 2 === 0 ? 1 : -1),
       phase: Math.random() * 10,
     });
   }
 
   const staff: THREE.Group[] = [];
   [
-    [-8, 3.2],
-    [10, -2.5],
-    [-22, -6.5],
+    [-11.5, 8.2],
+    [12.0, 6.8],
+    [-26.5, -3.5],
   ].forEach(([sx, sz], i) => {
     const s = buildHuman('staff', i + 2);
     s.position.set(sx, 0, sz);
@@ -675,30 +692,32 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
 
     addFasciaSign(group, tex.signKtm, 24, 4.0, 0, 14.85, -35.0);
 
-    [-28, 0, 30].forEach((bx) => addJetBridge(group, bx, -32, -16));
+    [-28, 0, 30].forEach((bx) => addJetBridge(group, bx, -32, -21));
 
-    // Distinct hotels, cafes & shops along Kathmandu airport access road
+    // Flanking valley hotel & duty-free placed cleanly outside the central TIA departure boulevard
     const ktmHotel = buildCommercialBuilding(tex, 'hotel', tex.shopSigns.hotelHimalaya, 0x463a30, 5);
-    ktmHotel.position.set(-42, 0, -76);
-    const ktmCafe = buildCommercialBuilding(tex, 'restaurant', tex.shopSigns.himalayanJava, 0x3b2a1e, 2);
-    ktmCafe.position.set(4, 0, -74);
+    ktmHotel.position.set(-62, 0, -88);
     const ktmShop = buildCommercialBuilding(tex, 'shop', tex.shopSigns.ktmDutyFree, 0x2b3950, 2);
-    ktmShop.position.set(42, 0, -75);
-    group.add(ktmHotel, ktmCafe, ktmShop);
+    ktmShop.position.set(62, 0, -88);
+    group.add(ktmHotel, ktmShop);
+
+    // Complete TIA Departure Sequence (Welcome gate, parking, taxi, crowd, check flow, concourse, transfer shuttle)
+    const tiaDeparture = buildTiaDepartureSequence(tex);
+    group.add(tiaDeparture.root);
 
     // Iconic Boudhanath Stupa landmark overlooking the eastern Kathmandu Valley
     const stupa = buildBoudhanathStupa(tex);
     stupa.position.set(126, 0, -148);
     group.add(stupa);
 
-    // Lush Kathmandu Valley branching broadleaf tree line flanking terminal & shops
+    // Lush Kathmandu Valley branching broadleaf tree line framing terminal & outer boulevard
     for (let i = 0; i < 36; i++) {
       const tx = -145 + i * 8.4 + (Math.random() - 0.5) * 3;
-      const inBuildingZone =
-        (tx > -58 && tx < -26) || (tx > -10 && tx < 18) || (tx > 28 && tx < 56);
-      if (inBuildingZone) continue;
+      const inClearZone =
+        (tx > -78 && tx < -46) || (tx > -36 && tx < 36) || (tx > 46 && tx < 78);
+      if (inClearZone) continue;
       const tree = buildBroadleafTree(1.25 + Math.random() * 0.9, tex);
-      tree.position.set(tx, 0, -70 - Math.random() * 24);
+      tree.position.set(tx, 0, -72 - Math.random() * 24);
       group.add(tree);
     }
 
@@ -706,6 +725,132 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     const peaks = buildHimalayas(680, 230, 108);
     peaks.position.set(0, -2, -235);
     group.add(peaks);
+
+    // Recognizable Pashupatinath Temple & Bagmati Riverbank Landmark (visible on climbout northeast of runway!)
+    const pashupatinathMarker = new THREE.Group();
+    pashupatinathMarker.name = 'pashupatinath-landmark';
+    const riverStrip = new THREE.Mesh(
+      new THREE.PlaneGeometry(14, 72),
+      new THREE.MeshStandardMaterial({
+        color: 0x3b82b6,
+        emissive: 0x164e63,
+        emissiveIntensity: 0.3,
+        roughness: 0.18,
+        metalness: 0.45,
+      }),
+    );
+    riverStrip.rotation.x = -Math.PI / 2;
+    riverStrip.position.set(0, 0.14, 0);
+    const ghatSteps = new THREE.Mesh(
+      new THREE.BoxGeometry(26, 0.9, 28),
+      new THREE.MeshStandardMaterial({ color: 0x9b8c7c, roughness: 0.88 }),
+    );
+    ghatSteps.position.set(-10, 0.45, -2);
+    const templeBase = new THREE.Mesh(
+      new THREE.BoxGeometry(11, 4.8, 11),
+      brickMat,
+    );
+    templeBase.position.set(-10, 3.2, -2);
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xf4c542,
+      emissive: 0xb45309,
+      emissiveIntensity: 0.38,
+      metalness: 0.88,
+      roughness: 0.22,
+    });
+    const roof1 = new THREE.Mesh(new THREE.ConeGeometry(9.2, 3.2, 4), goldMat);
+    roof1.rotation.y = Math.PI / 4;
+    roof1.position.set(-10, 7.0, -2);
+    const roof2 = new THREE.Mesh(new THREE.ConeGeometry(6.4, 2.8, 4), goldMat);
+    roof2.rotation.y = Math.PI / 4;
+    roof2.position.set(-10, 9.7, -2);
+    const gajur = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.55, 2.6, 10), goldMat);
+    gajur.position.set(-10, 12.1, -2);
+    const pRing = new THREE.Mesh(
+      new THREE.RingGeometry(15.5, 17.8, 40),
+      new THREE.MeshBasicMaterial({
+        color: 0xfcd34d,
+        transparent: true,
+        opacity: 0.0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    pRing.name = 'highlightRing';
+    pRing.rotation.x = -Math.PI / 2;
+    pRing.position.set(-8, 1.2, -2);
+    const pCanvas = document.createElement('canvas');
+    pCanvas.width = 512;
+    pCanvas.height = 112;
+    const pCtx = pCanvas.getContext('2d')!;
+    pCtx.fillStyle = 'rgba(7,12,24,0.88)';
+    pCtx.fillRect(0, 0, 512, 112);
+    pCtx.strokeStyle = '#fcd34d';
+    pCtx.lineWidth = 6;
+    pCtx.strokeRect(4, 4, 504, 104);
+    pCtx.fillStyle = '#fde68a';
+    pCtx.textAlign = 'center';
+    pCtx.textBaseline = 'middle';
+    pCtx.font = '700 32px "Plus Jakarta Sans", system-ui, sans-serif';
+    pCtx.fillText('PASHUPATINATH TEMPLE', 256, 44);
+    pCtx.fillStyle = '#e2e8f0';
+    pCtx.font = '600 20px "JetBrains Mono", monospace';
+    pCtx.fillText('BAGMATI RIVER · KATHMANDU', 256, 80);
+    const pTex = new THREE.CanvasTexture(pCanvas);
+    pTex.colorSpace = THREE.SRGBColorSpace;
+    const pLabel = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: pTex, transparent: true, opacity: 0.0, depthWrite: false }),
+    );
+    pLabel.name = 'highlightLabel';
+    pLabel.position.set(-8, 26, -2);
+    pLabel.scale.set(38, 8.3, 1);
+    pashupatinathMarker.add(riverStrip, ghatSteps, templeBase, roof1, roof2, gajur, pRing, pLabel);
+    pashupatinathMarker.position.set(175, 0, -56);
+    group.add(pashupatinathMarker);
+
+    // Mount Everest (8,849 m) Summit Horizon Highlight Marker
+    const everestMarker = new THREE.Group();
+    everestMarker.name = 'everest-landmark';
+    const eRing = new THREE.Mesh(
+      new THREE.RingGeometry(18, 22, 48),
+      new THREE.MeshBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    eRing.name = 'highlightRing';
+    eRing.position.set(0, 0, 0);
+    const eCanvas = document.createElement('canvas');
+    eCanvas.width = 512;
+    eCanvas.height = 112;
+    const eCtx = eCanvas.getContext('2d')!;
+    eCtx.fillStyle = 'rgba(7,12,24,0.88)';
+    eCtx.fillRect(0, 0, 512, 112);
+    eCtx.strokeStyle = '#7dd3fc';
+    eCtx.lineWidth = 6;
+    eCtx.strokeRect(4, 4, 504, 104);
+    eCtx.fillStyle = '#bae6fd';
+    eCtx.textAlign = 'center';
+    eCtx.textBaseline = 'middle';
+    eCtx.font = '700 34px "Plus Jakarta Sans", system-ui, sans-serif';
+    eCtx.fillText('MOUNT EVEREST', 256, 44);
+    eCtx.fillStyle = '#fde68a';
+    eCtx.font = '600 20px "JetBrains Mono", monospace';
+    eCtx.fillText('29,032 FT · 8,849 M · HIMALAYAS', 256, 80);
+    const eTex = new THREE.CanvasTexture(eCanvas);
+    eTex.colorSpace = THREE.SRGBColorSpace;
+    const eLabel = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: eTex, transparent: true, opacity: 0.0, depthWrite: false }),
+    );
+    eLabel.name = 'highlightLabel';
+    eLabel.position.set(0, 30, 0);
+    eLabel.scale.set(58, 12.6, 1);
+    everestMarker.add(eRing, eLabel);
+    everestMarker.position.set(92, 106, -230);
+    group.add(everestMarker);
 
     const radarArm = addControlTower(group, -62, -44, 29, 0xd9d2c7, 0xffd580, tex.glowSprite);
 
@@ -715,11 +860,11 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     group.add(heroPlane.group);
 
     const parkedA = buildAirliner('ek', tex);
-    parkedA.group.position.set(36, 0, -8);
+    parkedA.group.position.set(46, 0, -9);
     parkedA.group.rotation.y = Math.PI;
     group.add(parkedA.group);
     const parkedB = buildAirliner('ua', tex);
-    parkedB.group.position.set(-36, 0, -6);
+    parkedB.group.position.set(-46, 0, -8);
     parkedB.group.rotation.y = Math.PI;
     group.add(parkedB.group);
 
@@ -728,7 +873,17 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
 
     const ops = populateGroundOps(group, 0xd98a2b, 20, tex);
     const env = addOpenWorldSurroundings(group, tex, 'valley');
-    return { group, heroPlane, radarArm, ...ops, ...env, clouds };
+    return {
+      group,
+      heroPlane,
+      radarArm,
+      ...ops,
+      ...env,
+      clouds,
+      tiaDeparture,
+      pashupatinathMarker,
+      everestMarker,
+    };
   })();
 
   // =========================================================================
@@ -784,7 +939,7 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
 
     addFasciaSign(group, tex.signDubai, 26, 4.4, 0, 11.4, -34.2);
 
-    [-36, 0, 36].forEach((bx) => addJetBridge(group, bx, -34, -18));
+    [-36, 0, 36].forEach((bx) => addJetBridge(group, bx, -34, -22));
 
     // Waterfront Dubai hotel, dining bistro & terminal lounge along the airport promenade
     const dxbHotel = buildCommercialBuilding(tex, 'hotel', tex.shopSigns.alMarwah, 0x1e2c42, 6);
@@ -883,7 +1038,7 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     group.add(heroPlane.group);
 
     const parked = buildAirliner('fz', tex);
-    parked.group.position.set(-42, 0, -8);
+    parked.group.position.set(-48, 0, -9);
     parked.group.rotation.y = Math.PI;
     group.add(parked.group);
 
@@ -923,9 +1078,32 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     const clouds = buildClouds(tex, 46, 540, 320, 34, 80, 0xd4e4fa, 0x455b7e, 0.52);
     group.add(clouds);
 
+    const transitPavilion = buildTransitPavilion({
+      hubCode: 'DXB',
+      airportLabel: 'Dubai DXB',
+      flightLine: 'EK 235 · DXB → ORD',
+      accentHex: 0x3b4d66,
+      shuttleDir: -1,
+      tex,
+    });
+    transitPavilion.root.position.set(62, 0, 2);
+    group.add(transitPavilion.root);
+
     const ops = populateGroundOps(group, 0xc59a45, 18, tex);
     const env = addOpenWorldSurroundings(group, tex, 'desert');
-    return { group, heroPlane, radarArm, ...ops, ...env, clouds, water, trafficStreaks, warningLights, aurora };
+    return {
+      group,
+      heroPlane,
+      radarArm,
+      ...ops,
+      ...env,
+      clouds,
+      water,
+      trafficStreaks,
+      warningLights,
+      aurora,
+      transitPavilion,
+    };
   })();
 
   // =========================================================================
@@ -995,7 +1173,7 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     skytrain.position.set(-40, 11.0, -28);
     group.add(skytrain);
 
-    [-32, 0, 32].forEach((bx) => addJetBridge(group, bx, -34, -18));
+    [-32, 0, 32].forEach((bx) => addJetBridge(group, bx, -34, -22));
 
     // O'Hare plaza hotel & bistro behind access road overlooking Lake Michigan
     const ordHotel = buildCommercialBuilding(tex, 'hotel', tex.shopSigns.oharePlaza, 0x253850, 5);
@@ -1028,9 +1206,20 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     group.add(heroPlane.group);
 
     const parked = buildAirliner('ek', tex);
-    parked.group.position.set(44, 0, -8);
+    parked.group.position.set(50, 0, -9);
     parked.group.rotation.y = Math.PI;
     group.add(parked.group);
+
+    const transitPavilion = buildTransitPavilion({
+      hubCode: 'ORD',
+      airportLabel: "Chicago ORD",
+      flightLine: 'UA 2113 · ORD → FSD',
+      accentHex: 0x22416b,
+      shuttleDir: 1,
+      tex,
+    });
+    transitPavilion.root.position.set(-62, 0, 2);
+    group.add(transitPavilion.root);
 
     const snow = createPoints(880, 190, 48, 170, 0.44, 0xffffff, tex.snowflake);
     group.add(snow);
@@ -1040,7 +1229,7 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
 
     const ops = populateGroundOps(group, 0x1c5aa8, 18, tex);
     const env = addOpenWorldSurroundings(group, tex, 'winter');
-    return { group, heroPlane, radarArm, ...ops, ...env, clouds, water, skytrain, snow };
+    return { group, heroPlane, radarArm, ...ops, ...env, clouds, water, skytrain, snow, transitPavilion };
   })();
 
   // =========================================================================
@@ -1083,7 +1272,7 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
 
     addFasciaSign(group, tex.signSiouxFalls, 22, 4.0, 0, 12.6, -32.4);
 
-    [-18, 18].forEach((bx) => addJetBridge(group, bx, -33, -18));
+    [-18, 18].forEach((bx) => addJetBridge(group, bx, -33, -22));
 
     // Regional hotel, local grill & car rental center along Sioux Falls airport road
     const fsdHotel = buildCommercialBuilding(tex, 'hotel', tex.shopSigns.fallsInn, 0x324052, 4);
@@ -1449,10 +1638,13 @@ export function buildAllWorlds(tex: TextureBundle3D): WorldBundle {
     doorPivot.add(doorLeaf, handle, knocker, wreath);
     group.add(doorPivot);
 
+    const arrivalStory = buildVermillionArrivalStory();
+    group.add(arrivalStory.root);
+
     const snow = createPoints(480, 30, 15, 26, 0.24, 0xffffff, tex.snowflake);
     snow.position.set(0, 0, 4);
     group.add(snow);
-    return { group, doorPivot, knocker, portalLight, goldenRays, snow };
+    return { group, doorPivot, knocker, portalLight, goldenRays, snow, arrivalStory };
   })();
 
   // =========================================================================

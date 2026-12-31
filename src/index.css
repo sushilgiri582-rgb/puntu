@@ -2,7 +2,8 @@
 
 @theme {
   --font-display: "Cormorant Garamond", Georgia, serif;
-  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+  --font-nepali: "Noto Sans Devanagari", "Plus Jakarta Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
 
@@ -20,113 +21,125 @@ body,
   overflow: hidden;
   background: #04070e;
   font-family: var(--font-sans);
+  -webkit-tap-highlight-color: transparent;
 }
 
 .font-display {
   font-family: var(--font-display);
 }
 
+.font-nepali {
+  font-family: var(--font-nepali);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
+/* Ken Burns motion presets for the 8-scene cinematic intro (7s per scene + smooth overlap) */
+@keyframes kbZoomIn {
+  0% { transform: scale(1.02) translate3d(-1%, 0.6%, 0); }
+  100% { transform: scale(1.14) translate3d(1.2%, -0.8%, 0); }
 }
 
-@keyframes cinemaDollyWide {
-  0% {
-    transform: scale(1.03) translate3d(-0.8%, 0.4%, 0);
-  }
-  100% {
-    transform: scale(1.13) translate3d(1.1%, -0.8%, 0);
-  }
+@keyframes kbZoomOut {
+  0% { transform: scale(1.15) translate3d(1.2%, -0.6%, 0); }
+  100% { transform: scale(1.02) translate3d(-1%, 0.5%, 0); }
 }
 
-@keyframes cinemaAerialBank {
-  0% {
-    transform: scale(1.05) translate3d(-1.4%, 0.8%, 0) rotate(-0.5deg);
+@keyframes kbPanRight {
+  0% { transform: scale(1.1) translate3d(-2.2%, 0.4%, 0); }
+  100% { transform: scale(1.14) translate3d(1.8%, -0.6%, 0); }
+}
+
+@keyframes kbPanLeft {
+  0% { transform: scale(1.12) translate3d(2%, -0.4%, 0); }
+  100% { transform: scale(1.06) translate3d(-2%, 0.6%, 0); }
+}
+
+.kb-zoom-in { animation: kbZoomIn 9s ease-out forwards; }
+.kb-zoom-out { animation: kbZoomOut 9s ease-out forwards; }
+.kb-pan-right { animation: kbPanRight 9s ease-in-out forwards; }
+.kb-pan-left { animation: kbPanLeft 9s ease-in-out forwards; }
+
+@keyframes progressFill {
+  from { width: 0%; }
+  to { width: 100%; }
+}
+
+.anim-progress-fill {
+  animation-name: progressFill;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+@keyframes errorShake {
+  0%, 100% { transform: translateX(0); }
+  18% { transform: translateX(-8px); }
+  36% { transform: translateX(8px); }
+  54% { transform: translateX(-6px); }
+  72% { transform: translateX(6px); }
+  88% { transform: translateX(-3px); }
+}
+
+.anim-shake {
+  animation: errorShake 0.48s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes bokehDriftA {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(4vw, -3vh, 0) scale(1.12); }
+}
+
+@keyframes bokehDriftB {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1.05); }
+  50% { transform: translate3d(-4vw, 3.5vh, 0) scale(0.92); }
+}
+
+.anim-bokeh-a { animation: bokehDriftA 14s ease-in-out infinite; }
+.anim-bokeh-b { animation: bokehDriftB 18s ease-in-out infinite; }
+
+@keyframes doorKnockPulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 24px rgba(255, 196, 92, 0.45); }
+  50% { transform: scale(1.035); box-shadow: 0 0 42px rgba(255, 196, 92, 0.78); }
+}
+
+.anim-knock-glow {
+  animation: doorKnockPulse 2.4s ease-in-out infinite;
+}
+
+@keyframes neonTitleShimmer {
+  0%, 100% {
+    text-shadow:
+      0 0 18px rgba(39, 237, 255, 0.75),
+      0 0 42px rgba(166, 74, 255, 0.55),
+      0 0 72px rgba(255, 75, 200, 0.35);
   }
   50% {
-    transform: scale(1.11) translate3d(0.2%, -0.6%, 0) rotate(0.45deg);
-  }
-  100% {
-    transform: scale(1.14) translate3d(1.4%, -1.0%, 0) rotate(0.15deg);
-  }
-}
-
-@keyframes cinemaPushIn {
-  0% {
-    transform: scale(1.02) translate3d(0, 0.4%, 0);
-  }
-  100% {
-    transform: scale(1.1) translate3d(0, -0.5%, 0);
+    text-shadow:
+      0 0 22px rgba(255, 173, 66, 0.78),
+      0 0 48px rgba(255, 6, 212, 0.58),
+      0 0 82px rgba(101, 245, 160, 0.38);
   }
 }
 
-@keyframes doorKnockShake {
-  0%, 100% {
-    transform: scale(1.05) translate3d(0, 0, 0);
-  }
-  15% {
-    transform: scale(1.056) translate3d(-4px, 2px, 0);
-  }
-  30% {
-    transform: scale(1.05) translate3d(3px, -2px, 0);
-  }
-  45% {
-    transform: scale(1.058) translate3d(-3px, 1px, 0);
-  }
-  65% {
-    transform: scale(1.052) translate3d(2px, -1px, 0);
-  }
+.neon-title {
+  animation: neonTitleShimmer 5s ease-in-out infinite;
 }
 
-@keyframes goldenBurst {
-  0% {
-    opacity: 0;
-    transform: scale(0.35);
-  }
-  45% {
-    opacity: 0.96;
-  }
-  100% {
-    opacity: 1;
-    transform: scale(2.4);
-  }
+@keyframes fadeInUp {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
-.anim-dolly {
-  animation: cinemaDollyWide 16s ease-out forwards;
-}
-
-.anim-bank {
-  animation: cinemaAerialBank 16s ease-in-out forwards;
-}
-
-.anim-push {
-  animation: cinemaPushIn 16s ease-out forwards;
-}
-
-.anim-knock {
-  animation: doorKnockShake 0.68s ease-out;
-}
-
-.anim-golden-burst {
-  animation: goldenBurst 2.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+.anim-fade-up {
+  animation: fadeInUp 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
   }
 }

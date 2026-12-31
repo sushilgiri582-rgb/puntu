@@ -470,20 +470,51 @@ export function computeFlightState(
 
   // Align flight phase code strictly with FlightWorldEngine's exact u segments
   let status: FlightPhaseCode = 'TAXIING';
-  if (u < 0.27) status = 'TAXIING';
-  else if (u < 0.4) status = 'TAKEOFF';
-  else if (u < 0.55) status = 'CLIMBING';
-  else if (u < 0.67) status = 'CRUISING';
-  else if (u < 0.74) status = 'DESCENDING';
-  else if (u < 0.87) status = 'APPROACH';
-  else status = 'LANDING';
+  if (chapterId === 'flight-1') {
+    if (u < 0.27) status = 'TAXIING';
+    else if (u < 0.38) status = 'TAKEOFF';
+    else if (u < 0.565) status = 'CLIMBING';
+    else if (u < 0.67) status = 'CRUISING';
+    else if (u < 0.72) status = 'DESCENDING';
+    else if (u < 0.87) status = 'APPROACH';
+    else status = 'LANDING';
+  } else {
+    if (u < 0.27) status = 'TAXIING';
+    else if (u < 0.4) status = 'TAKEOFF';
+    else if (u < 0.55) status = 'CLIMBING';
+    else if (u < 0.67) status = 'CRUISING';
+    else if (u < 0.74) status = 'DESCENDING';
+    else if (u < 0.87) status = 'APPROACH';
+    else status = 'LANDING';
+  }
 
   // Route progress spans from liftoff (u=0.38) through touchdown (u=0.88)
   const routeProgress = clamp01((u - 0.36) / (0.89 - 0.36));
 
-  // Altitude curve in feet (consistent with status & cruise ceiling)
+  // Altitude curve in feet (consistent with landmark orbits & cruise ceiling)
   let altitudeFt = 0;
-  if (u < 0.36) {
+  if (chapterId === 'flight-1') {
+    if (u < 0.36) {
+      altitudeFt = 0;
+    } else if (u < 0.42) {
+      altitudeFt = Math.round(smooth(0.36, 0.42, u) * 5800);
+    } else if (u < 0.525) {
+      // Holding orbit over Pashupatinath Temple
+      altitudeFt = Math.round(5800 + ((u - 0.42) / 0.105) * 1400);
+    } else if (u < 0.565) {
+      // Climb northeast to Mount Everest
+      altitudeFt = Math.round(7200 + smooth(0.525, 0.565, u) * 22800);
+    } else if (u < 0.67) {
+      // Holding orbit above Mount Everest peak (29,032 ft)
+      altitudeFt = Math.round(30000 + ((u - 0.565) / 0.105) * 1800);
+    } else if (u < 0.72) {
+      altitudeFt = Math.round(31800 - smooth(0.67, 0.72, u) * 19800);
+    } else if (u < 0.87) {
+      altitudeFt = Math.round(12000 * (1 - Math.pow(clamp01((u - 0.72) / 0.15), 0.92)));
+    } else {
+      altitudeFt = 0;
+    }
+  } else if (u < 0.36) {
     altitudeFt = 0;
   } else if (u < 0.4) {
     altitudeFt = Math.round(smooth(0.36, 0.4, u) * 1200);
@@ -656,8 +687,46 @@ export function evaluateFlightMilestone(
     return { key, speaker, role, text };
   };
 
-  // 1. Climb passing 10,000 ft (never announce exact contradicting numbers)
-  if (state.status === 'CLIMBING' && altitudeFt >= 9500 && altitudeFt < 18000 && !firedKeys.has('alt-10k')) {
+  // Early Nepal landmark orbit callouts & Dubai approach ETA/distance (flight-1 only, strict English-only!)
+  if (state.chapterId === 'flight-1') {
+    if (u >= 0.415 && u < 0.53 && !firedKeys.has('lm-pashupatinath')) {
+      const approxAlt = Math.max(1200, Math.round(altitudeFt / 100) * 100);
+      return take(
+        'lm-pashupatinath',
+        'Captain',
+        'captain',
+        `Ladies and gentlemen, we are now passing over Pashupatinath Temple at ${approxAlt.toLocaleString()} feet.`,
+      );
+    }
+    if (u >= 0.56 && u < 0.67 && !firedKeys.has('lm-everest-live')) {
+      const approxAlt = Math.max(29000, Math.round(altitudeFt / 100) * 100);
+      return take(
+        'lm-everest-live',
+        'Captain',
+        'captain',
+        `Ladies and gentlemen, we are now passing Mount Everest at ${approxAlt.toLocaleString()} feet — one of the greatest sights in Nepal.`,
+      );
+    }
+    if (u >= 0.675 && u < 0.855 && !firedKeys.has('dxb-approach-eta')) {
+      const etaText = formatDurationSpoken(state.remainingMin);
+      return take(
+        'dxb-approach-eta',
+        'Captain',
+        'captain',
+        `Approaching Dubai: ${state.distanceRemainingKm.toLocaleString()} km and approx. ${etaText} remaining.`,
+      );
+    }
+    // Suppress duplicate filler callouts during flight-1 so landmark & Dubai ETA announcements stay crystal clear
+    return null;
+  }
+
+  // 1. Climb passing 10,000 ft (on non-flight-1 legs)
+  if (
+    state.status === 'CLIMBING' &&
+    altitudeFt >= 9500 &&
+    altitudeFt < 18000 &&
+    !firedKeys.has('alt-10k')
+  ) {
     return take(
       'alt-10k',
       'Captain',
@@ -667,7 +736,12 @@ export function evaluateFlightMilestone(
   }
 
   // 2. Climb passing 25,000 ft
-  if (state.status === 'CLIMBING' && altitudeFt >= 24500 && altitudeFt < cfg.cruiseAltitudeFt - 1500 && !firedKeys.has('alt-25k')) {
+  if (
+    state.status === 'CLIMBING' &&
+    altitudeFt >= 24500 &&
+    altitudeFt < cfg.cruiseAltitudeFt - 1500 &&
+    !firedKeys.has('alt-25k')
+  ) {
     return take(
       'alt-25k',
       'Captain',
@@ -677,7 +751,7 @@ export function evaluateFlightMilestone(
   }
 
   // 3. Reached cruising altitude & speed
-  if (state.status === 'CRUISING' && !firedKeys.has('cruise-level')) {
+  if (state.status === 'CRUISING' && u >= 0.55 && !firedKeys.has('cruise-level')) {
     return take(
       'cruise-level',
       'Captain',
@@ -694,7 +768,7 @@ export function evaluateFlightMilestone(
   // 5. Geographically accurate landmarks ONLY when aircraft is near them
   for (const lm of cfg.landmarks) {
     const key = `lm-${lm.id}`;
-    if (!firedKeys.has(key) && Math.abs(r - lm.progressAt) <= 0.055 && u >= 0.42) {
+    if (!firedKeys.has(key) && Math.abs(r - lm.progressAt) <= 0.055 && u >= 0.42 && u < 0.72) {
       return take(key, 'Captain', 'captain', lm.announcementText);
     }
   }

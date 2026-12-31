@@ -694,26 +694,28 @@ export function StreetViewExperience({
 
       {/* Honest Coverage Unavailable Notice */}
       {!loading && coverageStatus === 'unavailable' && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#070c17]/94 px-6 text-center">
-          <MapPin className="w-8 h-8 text-amber-300" />
-          <h2 className="mt-3 font-display text-2xl sm:text-3xl font-semibold text-white">
-            Street View Coverage Unavailable
-          </h2>
-          <p className="mt-2 max-w-md text-sm text-slate-300 leading-relaxed">{errorMsg}</p>
-          <button
-            type="button"
-            onClick={onContinue}
-            className="mt-5 flex items-center gap-2 rounded-lg bg-amber-300 px-5 py-2.5 text-sm font-semibold text-[#111521] hover:bg-amber-200 transition-colors"
-          >
-            {onContinueLabel || (mode === 'kathmandu' ? 'Continue to Airport' : 'Approach Front Door')}
-            <ArrowRight className="w-4 h-4" />
-          </button>
+        <div className="relative flex h-full w-full flex-col overflow-y-auto bg-[#070c17]/94 px-6 pt-28 pb-44 text-center">
+          <div className="mx-auto flex max-w-md flex-1 flex-col items-center justify-center gap-4">
+            <MapPin className="w-8 h-8 shrink-0 text-amber-300" />
+            <h2 className="font-display text-2xl sm:text-3xl font-semibold text-white">
+              Street View Coverage Unavailable
+            </h2>
+            <p className="text-sm text-slate-300 leading-relaxed">{errorMsg}</p>
+            <button
+              type="button"
+              onClick={onContinue}
+              className="mt-2 flex items-center gap-2 rounded-lg bg-amber-300 px-5 py-2.5 text-sm font-semibold text-[#111521] hover:bg-amber-200 transition-colors"
+            >
+              {onContinueLabel || (mode === 'kathmandu' ? 'Continue to Airport' : 'Approach Front Door')}
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </button>
+          </div>
         </div>
       )}
 
       {/* Minimal Cinematic Guided Route HUD (keeps Google logo, address & copyright unobstructed) */}
       {!loading && coverageStatus !== 'unavailable' && (
-        <div className="absolute top-[66px] right-4 sm:right-6 z-20 flex flex-col items-end gap-2 max-w-[min(360px,90vw)]">
+        <div className="absolute top-[78px] sm:top-[84px] right-4 sm:right-6 z-20 flex flex-col items-end gap-2 max-w-[min(360px,90vw)]">
           <div className="w-full rounded-lg bg-[#070c17]/90 border border-white/16 px-3.5 py-2.5 text-right shadow-xl">
             <p className="text-[10px] font-semibold tracking-[0.18em] uppercase text-amber-200/95">
               {arrived ? 'Arrival Complete' : isPaused ? 'Guided Drive Paused' : 'Auto Cinematic Drive'}

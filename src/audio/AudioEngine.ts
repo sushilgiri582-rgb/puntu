@@ -15,6 +15,7 @@ export type AnnouncementClipId =
 export interface ActiveAnnouncement {
   speaker: string;
   text: string;
+  side?: 'left' | 'right' | 'both';
 }
 
 const CLIP_META: Record<
@@ -82,7 +83,9 @@ export class AudioEngine {
   private jetNoiseGain: GainNode | null = null;
   private jetHumOsc: OscillatorNode | null = null;
   private jetHumGain: GainNode | null = null;
-  private lastFlightPhase = '';
+  private ambientStopTimers: number[] = [];
+  private lastFlightBucket = '';
+  private firedFlightBuckets = new Set<string>();
   private arrivalAnnouncedForFlight3 = false;
   private touchdownSoundPlayed = false;
 
@@ -99,6 +102,8 @@ export class AudioEngine {
   private seatbeltChimePlayed = false;
 
   // Voice synthesis cache & active playback tracking
+  private ttsAvailable: boolean | null = null;
+  private ttsProbePromise: Promise<boolean> | null = null;
   private clipCache = new Map<AnnouncementClipId, AudioBuffer>();
   private clipPending = new Map<AnnouncementClipId, Promise<AudioBuffer | null>>();
   private dynamicCache = new Map<string, AudioBuffer>();
@@ -114,6 +119,10 @@ export class AudioEngine {
   private lastDynamicFinishedAt = 0;
   private queuePumpTimer: number | null = null;
   private activeVoiceSource: AudioBufferSourceNode | null = null;
+  private activeAnnouncementKey: string | null = null;
+  private activeUtterance: SpeechSynthesisUtterance | null = null;
+  private browserTtsWarned = false;
+  private lastTerminalPaAt = 0;
   private playToken = 0;
 
   private onAnnouncementChange?: (a: ActiveAnnouncement | null) => void;
@@ -150,8 +159,54 @@ export class AudioEngine {
       this.noiseBuffer = this.createNoiseBuffer(this.ctx, 4);
     }
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+      void this.ctx.resume().catch(() => {
+        // Autoplay policy guard — stays safely silent until user gesture
+      });
     }
+    this.primeSpeechSynthesis();
+    void this.checkTtsAvailability();
+  }
+
+  private primeSpeechSynthesis(): void {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      if (!this.browserTtsWarned) {
+        this.browserTtsWarned = true;
+        console.warn('[PA] Browser speech synthesis is unavailable; showing PA captions only.');
+      }
+      return;
+    }
+    try {
+      const synth = window.speechSynthesis;
+      synth.getVoices();
+      if (synth.paused) {
+        synth.resume();
+      }
+    } catch {
+      // Safe guard in restricted iframes/browsers
+    }
+  }
+
+  private async checkTtsAvailability(): Promise<boolean> {
+    if (this.ttsAvailable !== null) return this.ttsAvailable;
+    if (this.ttsProbePromise) return this.ttsProbePromise;
+    this.ttsProbePromise = (async () => {
+      try {
+        const res = await fetch('/api/tts/list');
+        if (!res.ok) {
+          this.ttsAvailable = false;
+          return false;
+        }
+        const data = (await res.json()) as { available?: boolean };
+        this.ttsAvailable = data.available !== false;
+        return this.ttsAvailable;
+      } catch {
+        this.ttsAvailable = false;
+        return false;
+      } finally {
+        this.ttsProbePromise = null;
+      }
+    })();
+    return this.ttsProbePromise;
   }
 
   public setVolume(v: number): void {
@@ -172,14 +227,19 @@ export class AudioEngine {
     if (enabled) {
       this.unlock();
     }
-    if (!this.ctx || !this.masterGain) return;
+    if (!this.ctx || !this.masterGain || this.ctx.state === 'closed') return;
     const now = this.ctx.currentTime;
-    this.masterGain.gain.cancelScheduledValues(now);
-    this.masterGain.gain.setValueAtTime(Math.max(0.0001, this.masterGain.gain.value), now);
-    this.masterGain.gain.exponentialRampToValueAtTime(
-      enabled ? Math.max(0.0001, this.volume * 0.72) : 0.0001,
-      now + 0.3,
-    );
+    try {
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setValueAtTime(Math.max(0.0001, this.masterGain.gain.value), now);
+      this.masterGain.gain.setTargetAtTime(
+        enabled ? Math.max(0.0001, this.volume * 0.72) : 0.0001,
+        now,
+        enabled ? 0.12 : 0.08,
+      );
+    } catch {
+      // safe audio guard
+    }
 
     if (enabled && this.activeChapter) {
       this.startChapterAudio(this.activeChapter);
@@ -196,13 +256,14 @@ export class AudioEngine {
   public setChapter(chapter: ChapterId): void {
     if (this.activeChapter === chapter && this.enabled) return;
     this.activeChapter = chapter;
-    this.lastFlightPhase = '';
+    this.lastFlightBucket = '';
+    this.firedFlightBuckets.clear();
     this.arrivalAnnouncedForFlight3 = false;
     this.touchdownSoundPlayed = false;
     this.firedMilestoneKeys.clear();
     this.stopAmbient();
     this.stopVoice();
-    if (this.enabled && this.ctx && this.masterGain) {
+    if (this.enabled && this.ctx && this.masterGain && this.ctx.state !== 'closed') {
       this.startChapterAudio(chapter);
     }
   }
@@ -210,8 +271,108 @@ export class AudioEngine {
   /** Reset milestone deduplication when the user replays or jumps flight phase. */
   public resetFlightMilestones(): void {
     this.firedMilestoneKeys.clear();
+    this.firedFlightBuckets.clear();
+    this.lastFlightBucket = '';
+    this.touchdownSoundPlayed = false;
+    this.arrivalAnnouncedForFlight3 = false;
+    this.lastTerminalPaAt = 0;
     this.dynamicQueue = [];
     this.lastDynamicFinishedAt = 0;
+  }
+
+  /**
+   * Plays a zone-specific airport terminal PA announcement with spatial left/right
+   * chime panning, strict cooldown guard (never overlaps), and automatic Web Speech fallback.
+   */
+  public playTerminalPaAnnouncement(
+    key: string,
+    speaker: string,
+    text: string,
+    side: 'left' | 'right' | 'both' = 'both',
+  ): void {
+    if (this.firedMilestoneKeys.has(key)) return;
+    const nowMs = Date.now();
+    // Safe cooldown so rapid stage skips or ticks never overlap terminal PA lines
+    if (this.isSpeaking || nowMs - this.lastTerminalPaAt < 6500) {
+      return;
+    }
+    this.firedMilestoneKeys.add(key);
+    this.lastTerminalPaAt = nowMs;
+
+    this.onAnnouncementChange?.({ speaker, text, side });
+    if (!this.enabled) return;
+
+    this.unlock();
+    void this.playDynamicAnnouncement({ key, speaker, role: 'pa', text, side });
+  }
+
+  /** Cleanly halt all queued/active terminal PA announcements (e.g. when shuttle transfer starts). */
+  public stopTerminalPa(): void {
+    this.cancelQueuedAnnouncements(['tia-pa-', 'dxb-pa-', 'ord-pa-']);
+  }
+
+  /** Remove stale queued OR active landmark/ETA cues so they never linger into descent or landing. */
+  public cancelQueuedAnnouncements(prefixes: string[]): void {
+    this.dynamicQueue = this.dynamicQueue.filter(
+      (item) => !prefixes.some((p) => item.key.startsWith(p)),
+    );
+    if (
+      this.activeAnnouncementKey &&
+      prefixes.some((p) => this.activeAnnouncementKey!.startsWith(p))
+    ) {
+      this.stopVoice();
+    }
+  }
+
+  /**
+   * Priority one-time callout for guaranteed Nepal landmark orbits & Dubai approach ETA.
+   * Preempts older ambient/filler clips so the announcement never silently drops behind a queue lock.
+   * Never poisons deduplication when Sound is muted so toggling Sound On mid-orbit still speaks it!
+   */
+  public announcePriority(
+    key: string,
+    speaker: string,
+    role: SpeechRole,
+    text: string,
+    options?: { englishOnly?: boolean },
+  ): void {
+    const englishOnly = options?.englishOnly === true;
+    // Always surface visible PA caption immediately even if muted
+    this.onAnnouncementChange?.({ speaker, text });
+    if (!this.enabled) return;
+    if (this.firedMilestoneKeys.has(key)) return;
+    this.firedMilestoneKeys.add(key);
+
+    this.unlock();
+    // Clear any stale filler speech/queue lock so this landmark callout plays right away
+    this.stopVoice();
+    this.onAnnouncementChange?.({ speaker, text });
+
+    if (englishOnly) {
+      // Strict English-only direct cabin chime + Web Speech (zero network delay, zero Nepali voice/text)
+      const token = ++this.playToken;
+      this.isSpeaking = true;
+      this.activeAnnouncementKey = key;
+      this.onSpeakerChange?.(role);
+      this.playCabinChime();
+      const finish = () => {
+        if (token !== this.playToken) return;
+        this.activeAnnouncementKey = null;
+        this.onAnnouncementChange?.(null);
+        this.onSpeakerChange?.(null);
+        this.isSpeaking = false;
+        this.lastDynamicFinishedAt = Date.now();
+        this.pumpDynamicQueue();
+      };
+      const leadTimer = window.setTimeout(() => {
+        if (token !== this.playToken || !this.enabled) return;
+        this.speakWithBrowserTts(speaker, text, role, token, finish, undefined, true);
+      }, 420);
+      this.sequenceTimers.push(leadTimer);
+      return;
+    }
+
+    void this.playDynamicAnnouncement({ key, speaker, role, text });
   }
 
   /**
@@ -281,58 +442,120 @@ export class AudioEngine {
 
   /**
    * Synchronize jet engine thrust, landing roar & arrival announcements with live flight phase.
+   * Uses canonical phase buckets with one-shot triggers and smooth fade envelopes (zero glitches/loops).
    */
   public setFlightTelemetry(telemetry: FlightTelemetry): void {
-    if (!this.enabled || !this.ctx || !this.jetFilter || !this.jetNoiseGain || !this.jetHumOsc || !this.jetHumGain) {
+    if (
+      !this.enabled ||
+      !this.ctx ||
+      this.ctx.state === 'closed' ||
+      !this.jetFilter ||
+      !this.jetNoiseGain ||
+      !this.jetHumOsc ||
+      !this.jetHumGain
+    ) {
       return;
     }
-    const phase = telemetry.phase;
-    if (phase === this.lastFlightPhase) return;
-    this.lastFlightPhase = phase;
-    const now = this.ctx.currentTime;
 
-    if (phase.includes('Pushback') || phase.includes('Taxi')) {
-      this.jetFilter.frequency.setTargetAtTime(340, now, 0.8);
-      this.jetNoiseGain.gain.setTargetAtTime(0.14, now, 0.8);
-      this.jetHumOsc.frequency.setTargetAtTime(84, now, 0.9);
-      this.jetHumGain.gain.setTargetAtTime(0.045, now, 0.8);
-    } else if (phase.includes('Takeoff') || phase.includes('Rotate')) {
-      this.jetFilter.frequency.setTargetAtTime(980, now, 0.65);
-      this.jetNoiseGain.gain.setTargetAtTime(0.38, now, 0.6);
-      this.jetHumOsc.frequency.setTargetAtTime(148, now, 0.9);
-      this.jetHumGain.gain.setTargetAtTime(0.095, now, 0.6);
-    } else if (phase.includes('Climb')) {
-      this.jetFilter.frequency.setTargetAtTime(720, now, 0.9);
-      this.jetNoiseGain.gain.setTargetAtTime(0.30, now, 0.8);
-      this.jetHumOsc.frequency.setTargetAtTime(126, now, 0.9);
-      this.jetHumGain.gain.setTargetAtTime(0.075, now, 0.8);
-    } else if (phase.includes('Cruise')) {
-      this.jetFilter.frequency.setTargetAtTime(460, now, 1.1);
-      this.jetNoiseGain.gain.setTargetAtTime(0.20, now, 1.0);
-      this.jetHumOsc.frequency.setTargetAtTime(102, now, 1.0);
-      this.jetHumGain.gain.setTargetAtTime(0.055, now, 1.0);
-    } else if (phase.includes('Approach') || phase.includes('Descent') || phase.includes('Flare')) {
-      this.jetFilter.frequency.setTargetAtTime(520, now, 0.8);
-      this.jetNoiseGain.gain.setTargetAtTime(0.22, now, 0.8);
-      this.jetHumOsc.frequency.setTargetAtTime(96, now, 0.8);
-      this.jetHumGain.gain.setTargetAtTime(0.055, now, 0.8);
-      if (this.activeChapter === 'flight-3' && !this.arrivalAnnouncedForFlight3) {
-        this.arrivalAnnouncedForFlight3 = true;
-        this.queueVoiceSequence(['arrival-pilot'], 300);
+    const phase = telemetry.phase;
+    const bucket =
+      phase.includes('Pushback') || phase.includes('Taxi') || phase.includes('Stand') || phase.includes('Lining')
+        ? 'taxi'
+        : phase.includes('Takeoff') || phase.includes('Rotate')
+          ? 'takeoff'
+          : phase.includes('Climb') || phase.includes('Liftoff')
+            ? 'climb'
+            : phase.includes('Cruise')
+              ? 'cruise'
+              : phase.includes('Approach') || phase.includes('Descent') || phase.includes('Flare')
+                ? 'approach'
+                : phase.includes('Touchdown') || phase.includes('Reverse')
+                  ? 'touchdown'
+                  : phase.includes('Rollout') || phase.includes('Braking')
+                    ? 'rollout'
+                    : '';
+
+    if (!bucket || bucket === this.lastFlightBucket) return;
+    this.lastFlightBucket = bucket;
+
+    const now = this.ctx.currentTime;
+    const rampParam = (param: AudioParam, target: number, tc: number) => {
+      try {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(Math.max(0.0001, param.value), now);
+        param.setTargetAtTime(Math.max(0.0001, target), now, tc);
+      } catch {
+        // Ignore transient Web Audio scheduling errors
       }
-    } else if (phase.includes('Touchdown') || phase.includes('Reverse') || phase.includes('Rollout')) {
-      if (!this.touchdownSoundPlayed) {
-        this.touchdownSoundPlayed = true;
-        this.playTouchdownThump();
+    };
+
+    try {
+      if (bucket === 'taxi') {
+        rampParam(this.jetFilter.frequency, 340, 0.75);
+        rampParam(this.jetNoiseGain.gain, 0.13, 0.75);
+        rampParam(this.jetHumOsc.frequency, 84, 0.85);
+        rampParam(this.jetHumGain.gain, 0.04, 0.75);
+      } else if (bucket === 'takeoff') {
+        // Smooth one-shot takeoff spool-up + thrust envelope (no abrupt step jump)
+        rampParam(this.jetFilter.frequency, 920, 0.9);
+        rampParam(this.jetNoiseGain.gain, 0.34, 0.85);
+        rampParam(this.jetHumOsc.frequency, 142, 1.0);
+        rampParam(this.jetHumGain.gain, 0.088, 0.85);
+        if (!this.firedFlightBuckets.has('takeoff-spool')) {
+          this.firedFlightBuckets.add('takeoff-spool');
+          this.playTakeoffSpool();
+        }
+      } else if (bucket === 'climb') {
+        rampParam(this.jetFilter.frequency, 700, 0.95);
+        rampParam(this.jetNoiseGain.gain, 0.27, 0.9);
+        rampParam(this.jetHumOsc.frequency, 124, 0.95);
+        rampParam(this.jetHumGain.gain, 0.07, 0.9);
+      } else if (bucket === 'cruise') {
+        rampParam(this.jetFilter.frequency, 450, 1.2);
+        rampParam(this.jetNoiseGain.gain, 0.19, 1.15);
+        rampParam(this.jetHumOsc.frequency, 102, 1.15);
+        rampParam(this.jetHumGain.gain, 0.052, 1.15);
+      } else if (bucket === 'approach') {
+        rampParam(this.jetFilter.frequency, 510, 0.9);
+        rampParam(this.jetNoiseGain.gain, 0.21, 0.9);
+        rampParam(this.jetHumOsc.frequency, 95, 0.9);
+        rampParam(this.jetHumGain.gain, 0.054, 0.9);
+        if (this.activeChapter === 'flight-3' && !this.arrivalAnnouncedForFlight3) {
+          this.arrivalAnnouncedForFlight3 = true;
+          this.queueVoiceSequence(['arrival-pilot'], 300);
+        }
+      } else if (bucket === 'touchdown') {
+        // Immediately stop prior-leg/cruise/landmark/ETA voice cues on touchdown
+        this.cancelQueuedAnnouncements([
+          'lm-',
+          'alt-',
+          'cruise-',
+          'comfort',
+          'eta-',
+          'approach',
+          'dxb-approach-eta',
+        ]);
+        if (!this.touchdownSoundPlayed) {
+          this.touchdownSoundPlayed = true;
+          this.playTouchdownThump();
+        }
+        rampParam(this.jetFilter.frequency, 980, 0.35);
+        rampParam(this.jetNoiseGain.gain, 0.26, 0.35);
+        rampParam(this.jetHumOsc.frequency, 110, 0.5);
+        rampParam(this.jetHumGain.gain, 0.058, 0.45);
+        if (this.activeChapter === 'flight-3' && !this.arrivalAnnouncedForFlight3) {
+          this.arrivalAnnouncedForFlight3 = true;
+          this.queueVoiceSequence(['fsd-pa'], 2400);
+        }
+      } else if (bucket === 'rollout') {
+        // Gentle rollout deceleration fade-out toward quiet apron idle
+        rampParam(this.jetFilter.frequency, 280, 0.9);
+        rampParam(this.jetNoiseGain.gain, 0.075, 0.95);
+        rampParam(this.jetHumOsc.frequency, 72, 0.95);
+        rampParam(this.jetHumGain.gain, 0.022, 0.95);
       }
-      this.jetFilter.frequency.setTargetAtTime(1120, now, 0.25);
-      this.jetNoiseGain.gain.setTargetAtTime(0.34, now, 0.25);
-      this.jetHumOsc.frequency.setTargetAtTime(118, now, 0.5);
-      this.jetHumGain.gain.setTargetAtTime(0.07, now, 0.4);
-      if (this.activeChapter === 'flight-3' && !this.arrivalAnnouncedForFlight3) {
-        this.arrivalAnnouncedForFlight3 = true;
-        this.queueVoiceSequence(['fsd-pa'], 2400);
-      }
+    } catch {
+      // Safe audio guard
     }
   }
 
@@ -425,10 +648,11 @@ export class AudioEngine {
     }
   }
 
-  public playAirportChime(): void {
-    if (!this.ctx || !this.voiceBus || !this.enabled) return;
+  public playAirportChime(side: 'left' | 'right' | 'both' = 'both'): void {
+    if (!this.ctx || !this.voiceBus || !this.enabled || this.ctx.state === 'closed') return;
     const now = this.ctx.currentTime;
     const notes = [523.25, 659.25, 783.99]; // C5 - E5 - G5 international PA chime
+    const panVal = side === 'left' ? -0.58 : side === 'right' ? 0.58 : 0;
     notes.forEach((f, idx) => {
       if (!this.ctx || !this.voiceBus) return;
       const t = now + idx * 0.27;
@@ -439,7 +663,13 @@ export class AudioEngine {
       gain.gain.setValueAtTime(0.0001, t);
       gain.gain.linearRampToValueAtTime(0.09, t + 0.025);
       gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.8);
-      osc.connect(gain).connect(this.voiceBus);
+      if (typeof this.ctx.createStereoPanner === 'function' && panVal !== 0) {
+        const panner = this.ctx.createStereoPanner();
+        panner.pan.setValueAtTime(panVal, t);
+        osc.connect(gain).connect(panner).connect(this.voiceBus);
+      } else {
+        osc.connect(gain).connect(this.voiceBus);
+      }
       osc.start(t);
       osc.stop(t + 0.85);
     });
@@ -472,44 +702,103 @@ export class AudioEngine {
   }
 
   public dispose(): void {
+    this.enabled = false;
     this.stopAmbient();
     this.stopVoice();
     if (this.ctx) {
-      void this.ctx.close();
+      const ctx = this.ctx;
+      const mg = this.masterGain;
       this.ctx = null;
       this.masterGain = null;
       this.ambientBus = null;
       this.voiceBus = null;
+      try {
+        if (mg && ctx.state !== 'closed') {
+          const now = ctx.currentTime;
+          mg.gain.cancelScheduledValues(now);
+          mg.gain.setValueAtTime(Math.max(0.0001, mg.gain.value), now);
+          mg.gain.setTargetAtTime(0.0001, now, 0.03);
+        }
+        void ctx.close().catch(() => {});
+      } catch {
+        // already closed
+      }
+    }
+  }
+
+  private playTakeoffSpool(): void {
+    if (!this.ctx || !this.ambientBus || !this.enabled || this.ctx.state === 'closed') return;
+    try {
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(180, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 2.4);
+      osc.frequency.exponentialRampToValueAtTime(260, now + 4.2);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.032, now + 1.1);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 4.3);
+      osc.connect(gain).connect(this.ambientBus);
+      osc.start(now);
+      osc.stop(now + 4.4);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          gain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // safe audio guard
     }
   }
 
   private playTouchdownThump(): void {
-    if (!this.ctx || !this.ambientBus || !this.noiseBuffer) return;
-    const now = this.ctx.currentTime;
-    // Tire chirp + landing gear thud
-    const thud = this.ctx.createOscillator();
-    const tg = this.ctx.createGain();
-    thud.type = 'sine';
-    thud.frequency.setValueAtTime(92, now);
-    thud.frequency.exponentialRampToValueAtTime(34, now + 0.25);
-    tg.gain.setValueAtTime(0.32, now);
-    tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.3);
-    thud.connect(tg).connect(this.ambientBus);
-    thud.start(now);
-    thud.stop(now + 0.32);
+    if (!this.ctx || !this.ambientBus || !this.noiseBuffer || !this.enabled || this.ctx.state === 'closed') return;
+    try {
+      const now = this.ctx.currentTime;
+      // Smooth attack/release landing gear thud (zero click)
+      const thud = this.ctx.createOscillator();
+      const tg = this.ctx.createGain();
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(92, now);
+      thud.frequency.exponentialRampToValueAtTime(34, now + 0.28);
+      tg.gain.setValueAtTime(0.0001, now);
+      tg.gain.linearRampToValueAtTime(0.26, now + 0.018);
+      tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+      thud.connect(tg).connect(this.ambientBus);
+      thud.start(now);
+      thud.stop(now + 0.36);
 
-    const chirp = this.ctx.createBufferSource();
-    chirp.buffer = this.noiseBuffer;
-    const bp = this.ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(1950, now);
-    bp.Q.value = 6.0;
-    const cg = this.ctx.createGain();
-    cg.gain.setValueAtTime(0.0001, now);
-    cg.gain.linearRampToValueAtTime(0.14, now + 0.02);
-    cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
-    chirp.connect(bp).connect(cg).connect(this.ambientBus);
-    chirp.start(now, 0.2, 0.3);
+      // Gentle tire chirp with safe offset & fade
+      const chirp = this.ctx.createBufferSource();
+      chirp.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1920, now);
+      bp.Q.value = 5.5;
+      const cg = this.ctx.createGain();
+      cg.gain.setValueAtTime(0.0001, now);
+      cg.gain.linearRampToValueAtTime(0.11, now + 0.025);
+      cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      chirp.connect(bp).connect(cg).connect(this.ambientBus);
+      chirp.start(now, 0.2, 0.3);
+      chirp.onended = () => {
+        try {
+          chirp.disconnect();
+          bp.disconnect();
+          cg.disconnect();
+          thud.disconnect();
+          tg.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // safe audio guard
+    }
   }
 
   private triggerWoodKnock(startTime: number, strength: number): void {
@@ -539,29 +828,25 @@ export class AudioEngine {
   }
 
   private startChapterAudio(chapter: ChapterId): void {
-    if (!this.ctx || !this.ambientBus) return;
+    if (!this.ctx || !this.ambientBus || this.ctx.state === 'closed') return;
 
     switch (chapter) {
       case 'ktm-street':
-        this.startCrowdNoise(0.14, 520);
-        this.startRoadHum(0.08);
+      case 'drive':
+      case 'door':
+        // Clean silence on entry & ground chapters — no harsh hiss or static loops
         break;
       case 'ktm-airport':
-        this.startCrowdNoise(0.22, 560);
-        this.startJetBed(0.10, 118, 420);
-        this.triggerChapterAnnouncement(chapter, 1200);
-        break;
       case 'dubai':
       case 'chicago':
-        this.startCrowdNoise(0.23, 660);
-        this.startJetBed(0.06, 108, 360);
-        this.triggerChapterAnnouncement(chapter, 1100);
+        // Crisp PA chime + phase-locked airport announcement only (no terminal hiss/static)
+        this.triggerChapterAnnouncement(chapter, chapter === 'ktm-airport' ? 1200 : 1100);
         break;
       case 'flight-1':
       case 'flight-2':
       case 'flight-3':
-        this.startJetBed(0.22, 92, 460);
-        this.startCabinWind(0.14);
+        // Keep real aircraft engine bed + takeoff/landing cues + PA announcements (no cabin wind static)
+        this.startJetBed(0.16, 92, 340);
         this.triggerChapterAnnouncement(chapter, 1200);
         break;
       case 'road-trip':
@@ -574,15 +859,7 @@ export class AudioEngine {
           this.sequenceTimers.push(chimeTimer);
         }
         break;
-      case 'drive':
-        this.startRoadHum(0.17);
-        this.startWinterWind(0.065);
-        break;
-      case 'door':
-        this.startWinterWind(0.11);
-        break;
       case 'celebration':
-        this.startWinterWind(0.05);
         this.startCelebrationMusic();
         this.fireworkTimer = window.setInterval(() => {
           this.playFireworkBurst(0.55 + Math.random() * 0.45);
@@ -633,20 +910,19 @@ export class AudioEngine {
       if (token !== this.playToken || !this.enabled) return;
 
       if (!buffer || !this.ctx || !this.voiceBus) {
-        // Show text quietly if audio generation failed
-        this.onAnnouncementChange?.({ speaker: meta.speaker, text: meta.text });
-        const hideTimer = window.setTimeout(() => {
+        // Seamless Web Speech fallback when server TTS is quota-paused or unavailable
+        this.speakWithBrowserTts(meta.speaker, meta.text, meta.style === 'terminal' ? 'pa' : 'captain', token, () => {
           if (token !== this.playToken) return;
           this.onAnnouncementChange?.(null);
           if (idx + 1 < clips.length) {
-            void playAtIndex(idx + 1);
+            const gapTimer = window.setTimeout(() => void playAtIndex(idx + 1), 1200);
+            this.sequenceTimers.push(gapTimer);
           } else {
             this.isSpeaking = false;
             this.lastDynamicFinishedAt = Date.now();
             this.pumpDynamicQueue();
           }
-        }, 4800);
-        this.sequenceTimers.push(hideTimer);
+        });
         return;
       }
 
@@ -696,12 +972,15 @@ export class AudioEngine {
     speaker: string;
     role: SpeechRole;
     text: string;
+    side?: 'left' | 'right' | 'both';
   }): Promise<void> {
     const token = ++this.playToken;
     this.isSpeaking = true;
+    this.activeAnnouncementKey = item.key;
 
     const finish = () => {
       if (token !== this.playToken) return;
+      this.activeAnnouncementKey = null;
       this.onAnnouncementChange?.(null);
       this.onSpeakerChange?.(null);
       this.isSpeaking = false;
@@ -715,8 +994,12 @@ export class AudioEngine {
       item.role === 'passenger2' ||
       item.role === 'passenger3';
 
-    // Authentic chimes: terminal PA, aircraft cabin, subtle single GPS ping, or NONE for human car chat!
-    if (item.role === 'pa') this.playAirportChime();
+    // Show caption immediately so text is never delayed while voice initializes
+    this.onAnnouncementChange?.({ speaker: item.speaker, text: item.text, side: item.side });
+    this.onSpeakerChange?.(item.role);
+
+    // Authentic chimes: spatial terminal PA, aircraft cabin, subtle single GPS ping, or NONE for human car chat
+    if (item.role === 'pa') this.playAirportChime(item.side ?? 'both');
     else if (item.role === 'captain' || item.role === 'crew') this.playCabinChime();
     else if (item.role === 'gps') this.playGpsPing();
 
@@ -724,10 +1007,12 @@ export class AudioEngine {
     if (token !== this.playToken || !this.enabled) return;
 
     if (!buffer || !this.ctx || !this.voiceBus) {
-      this.onAnnouncementChange?.({ speaker: item.speaker, text: item.text });
-      this.onSpeakerChange?.(item.role);
-      const hideTimer = window.setTimeout(finish, 4600);
-      this.sequenceTimers.push(hideTimer);
+      const leadMs = isCarConversation ? 80 : 480;
+      const speechTimer = window.setTimeout(() => {
+        if (token !== this.playToken || !this.enabled) return;
+        this.speakWithBrowserTts(item.speaker, item.text, item.role, token, finish, item.side);
+      }, leadMs);
+      this.sequenceTimers.push(speechTimer);
       return;
     }
 
@@ -742,9 +1027,124 @@ export class AudioEngine {
         buffer,
         token,
         finish,
+        item.side,
       );
     }, leadMs);
     this.sequenceTimers.push(startTimer);
+  }
+
+  private speakWithBrowserTts(
+    speaker: string,
+    text: string,
+    role: SpeechRole,
+    token: number,
+    onEnded: () => void,
+    side?: 'left' | 'right' | 'both',
+    englishOnly = false,
+  ): void {
+    this.onAnnouncementChange?.({ speaker, text, side });
+    const synth =
+      typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? window.speechSynthesis
+        : null;
+    if (!synth) {
+      if (!this.browserTtsWarned) {
+        this.browserTtsWarned = true;
+        console.warn('[PA] Browser speech synthesis is unavailable; showing PA captions only.');
+      }
+      const hideTimer = window.setTimeout(() => {
+        if (token === this.playToken) onEnded();
+      }, 5200);
+      this.sequenceTimers.push(hideTimer);
+      return;
+    }
+
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (this.activeUtterance) {
+        this.activeUtterance = null;
+      }
+      if (this.ctx && this.ctx.state !== 'closed' && this.ambientBus) {
+        try {
+          this.ambientBus.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.35);
+        } catch {
+          // ignore
+        }
+      }
+      if (token === this.playToken) onEnded();
+    };
+
+    const dispatchSpeak = () => {
+      if (settled || token !== this.playToken || !this.enabled) return;
+      try {
+        if (synth.paused) synth.resume();
+
+        const utt = new SpeechSynthesisUtterance(text);
+        const voices = synth.getVoices();
+        const isNonEnglishRegional = (v: SpeechSynthesisVoice) =>
+          /^(ne|hi)\b/i.test(v.lang) || /nepal|hindi|devanagari/i.test(v.name);
+        const englishVoice = englishOnly
+          ? voices.find((v) => v.lang === 'en-US' && !isNonEnglishRegional(v) && !/google/i.test(v.name)) ||
+            voices.find((v) => v.lang === 'en-US' && !isNonEnglishRegional(v)) ||
+            voices.find((v) => /^en-(GB|AU|CA|IE|NZ)/i.test(v.lang) && !isNonEnglishRegional(v)) ||
+            voices.find((v) => v.lang.toLowerCase().startsWith('en') && !isNonEnglishRegional(v))
+          : voices.find((v) => v.lang === 'en-US' && !/google/i.test(v.name)) ||
+            voices.find((v) => v.lang.startsWith('en')) ||
+            voices[0];
+        if (englishVoice) utt.voice = englishVoice;
+        utt.lang = 'en-US';
+        utt.volume = Math.max(0.25, Math.min(1, this.volume));
+        if (role === 'captain') {
+          utt.rate = 0.94;
+          utt.pitch = 0.92;
+        } else if (role === 'crew') {
+          utt.rate = 0.98;
+          utt.pitch = 1.04;
+        } else if (role === 'pa') {
+          utt.rate = 0.93;
+          utt.pitch = 0.98;
+        } else {
+          utt.rate = 1.0;
+          utt.pitch = 1.0;
+        }
+
+        if (this.ctx && this.ctx.state !== 'closed' && this.ambientBus) {
+          try {
+            this.ambientBus.gain.setTargetAtTime(0.45, this.ctx.currentTime, 0.22);
+          } catch {
+            // ignore
+          }
+        }
+
+        utt.onend = settle;
+        utt.onerror = settle;
+        this.activeUtterance = utt;
+        synth.speak(utt);
+
+        // Safety timer in case a browser silently drops utterance.onend so the queue never deadlocks
+        const maxHoldMs = Math.max(5200, Math.min(14000, text.length * 95 + 2800));
+        const guardTimer = window.setTimeout(settle, maxHoldMs);
+        this.sequenceTimers.push(guardTimer);
+      } catch {
+        const fallbackTimer = window.setTimeout(settle, 5200);
+        this.sequenceTimers.push(fallbackTimer);
+      }
+    };
+
+    // Chromium can silently drop the first utterance if synth.cancel() runs synchronously in the same tick
+    if (synth.speaking || synth.pending) {
+      try {
+        synth.cancel();
+      } catch {
+        // ignore
+      }
+      const gapTimer = window.setTimeout(dispatchSpeak, 65);
+      this.sequenceTimers.push(gapTimer);
+    } else {
+      dispatchSpeak();
+    }
   }
 
   private async fetchAndDecodeDynamic(
@@ -760,17 +1160,20 @@ export class AudioEngine {
 
     const promise = (async () => {
       try {
+        const available = await this.checkTtsAvailability();
+        if (!available) return null;
         const res = await fetch('/api/tts/speak', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role, text }),
         });
-        if (!res.ok) {
-          console.warn(`[Audio] Dynamic TTS unavailable: HTTP ${res.status}`);
+        if (res.status === 204 || res.status === 429) {
+          this.ttsAvailable = false;
           return null;
         }
+        if (!res.ok) return null;
         const arrayBuf = await res.arrayBuffer();
-        if (!this.ctx) return null;
+        if (!arrayBuf.byteLength || !this.ctx) return null;
         const decoded = await this.ctx.decodeAudioData(arrayBuf.slice(0));
         if (this.dynamicCache.size >= 40) {
           const first = this.dynamicCache.keys().next().value;
@@ -778,8 +1181,7 @@ export class AudioEngine {
         }
         this.dynamicCache.set(cacheKey, decoded);
         return decoded;
-      } catch (err) {
-        console.warn('[Audio] Failed to load dynamic TTS:', err);
+      } catch {
         return null;
       } finally {
         this.dynamicPending.delete(cacheKey);
@@ -799,18 +1201,20 @@ export class AudioEngine {
 
     const promise = (async () => {
       try {
+        const available = await this.checkTtsAvailability();
+        if (!available) return null;
         const res = await fetch(`/api/tts/${clipId}`);
-        if (!res.ok) {
-          console.warn(`[Audio] TTS unavailable for ${clipId}: HTTP ${res.status}`);
+        if (res.status === 204 || res.status === 429) {
+          this.ttsAvailable = false;
           return null;
         }
+        if (!res.ok) return null;
         const arrayBuf = await res.arrayBuffer();
-        if (!this.ctx) return null;
+        if (!arrayBuf.byteLength || !this.ctx) return null;
         const decoded = await this.ctx.decodeAudioData(arrayBuf.slice(0));
         this.clipCache.set(clipId, decoded);
         return decoded;
-      } catch (err) {
-        console.warn(`[Audio] Failed to load TTS clip ${clipId}:`, err);
+      } catch {
         return null;
       } finally {
         this.clipPending.delete(clipId);
@@ -838,6 +1242,7 @@ export class AudioEngine {
     buffer: AudioBuffer,
     token: number,
     onEnded: () => void,
+    side?: 'left' | 'right' | 'both',
   ): void {
     if (!this.ctx || !this.voiceBus || !this.ambientBus) return;
     const now = this.ctx.currentTime;
@@ -871,26 +1276,41 @@ export class AudioEngine {
     src.connect(hp).connect(presence).connect(lp).connect(comp).connect(this.voiceBus);
 
     // Subtle concourse hall reflection for airport terminal announcements
+    let delayNode: DelayNode | null = null;
+    let delayGainNode: GainNode | null = null;
+    let fbNode: GainNode | null = null;
     if (style === 'terminal') {
-      const delay = this.ctx.createDelay(0.5);
-      delay.delayTime.value = 0.16;
-      const delayGain = this.ctx.createGain();
-      delayGain.gain.value = 0.11;
-      const fb = this.ctx.createGain();
-      fb.gain.value = 0.22;
-      comp.connect(delay);
-      delay.connect(fb).connect(delay);
-      delay.connect(delayGain).connect(this.voiceBus);
+      delayNode = this.ctx.createDelay(0.5);
+      delayNode.delayTime.value = 0.16;
+      delayGainNode = this.ctx.createGain();
+      delayGainNode.gain.value = 0.11;
+      fbNode = this.ctx.createGain();
+      fbNode.gain.value = 0.22;
+      comp.connect(delayNode);
+      delayNode.connect(fbNode).connect(delayNode);
+      delayNode.connect(delayGainNode).connect(this.voiceBus);
     }
 
     this.activeVoiceSource = src;
-    this.onAnnouncementChange?.({ speaker, text });
+    this.onAnnouncementChange?.({ speaker, text, side });
 
     src.onended = () => {
+      try {
+        src.disconnect();
+        hp.disconnect();
+        presence.disconnect();
+        lp.disconnect();
+        comp.disconnect();
+        delayNode?.disconnect();
+        delayGainNode?.disconnect();
+        fbNode?.disconnect();
+      } catch {
+        // already disconnected
+      }
       if (this.activeVoiceSource === src) {
         this.activeVoiceSource = null;
       }
-      if (this.ctx && this.ambientBus) {
+      if (this.ctx && this.ctx.state !== 'closed' && this.ambientBus) {
         this.ambientBus.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.45);
       }
       if (token === this.playToken) {
@@ -898,7 +1318,11 @@ export class AudioEngine {
       }
     };
 
-    src.start(now);
+    try {
+      src.start(now);
+    } catch {
+      onEnded();
+    }
   }
 
   private clearSequenceTimers(): void {
@@ -909,12 +1333,25 @@ export class AudioEngine {
   private stopVoice(): void {
     this.playToken++;
     this.isSpeaking = false;
+    this.activeAnnouncementKey = null;
     this.dynamicQueue = [];
     if (this.queuePumpTimer !== null) {
       window.clearTimeout(this.queuePumpTimer);
       this.queuePumpTimer = null;
     }
     this.clearSequenceTimers();
+    if (this.activeUtterance) {
+      this.activeUtterance.onend = null;
+      this.activeUtterance.onerror = null;
+      this.activeUtterance = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
     if (this.activeVoiceSource) {
       try {
         this.activeVoiceSource.onended = null;
@@ -924,7 +1361,7 @@ export class AudioEngine {
       }
       this.activeVoiceSource = null;
     }
-    if (this.ctx && this.ambientBus) {
+    if (this.ctx && this.ctx.state !== 'closed' && this.ambientBus) {
       this.ambientBus.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.25);
     }
     this.onAnnouncementChange?.(null);
@@ -932,6 +1369,8 @@ export class AudioEngine {
   }
 
   private stopAmbient(): void {
+    this.ambientStopTimers.forEach((id) => window.clearTimeout(id));
+    this.ambientStopTimers = [];
     this.ambientStops.forEach((fn) => fn());
     this.ambientStops = [];
     this.jetFilter = null;
@@ -955,47 +1394,6 @@ export class AudioEngine {
       window.clearInterval(this.fireworkTimer);
       this.fireworkTimer = null;
     }
-  }
-
-  private startCrowdNoise(level: number, centerFreq: number): void {
-    if (!this.ctx || !this.ambientBus || !this.noiseBuffer) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    src.loop = true;
-
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = centerFreq;
-    filter.Q.value = 0.7;
-
-    const lfo = this.ctx.createOscillator();
-    const lfoGain = this.ctx.createGain();
-    lfo.frequency.value = 0.28;
-    lfoGain.gain.value = 140;
-    lfo.connect(lfoGain).connect(filter.frequency);
-
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(level, now + 1.0);
-
-    src.connect(filter).connect(gain).connect(this.ambientBus);
-    src.start(now);
-    lfo.start(now);
-
-    this.ambientStops.push(() => {
-      const t = this.ctx?.currentTime ?? 0;
-      gain.gain.cancelScheduledValues(t);
-      gain.gain.setTargetAtTime(0.0001, t, 0.15);
-      window.setTimeout(() => {
-        try {
-          src.stop();
-          lfo.stop();
-        } catch {
-          // already stopped
-        }
-      }, 600);
-    });
   }
 
   private startJetBed(level: number, turbineHz: number, roarHz: number): void {
@@ -1035,125 +1433,33 @@ export class AudioEngine {
     this.jetHumGain = humGain;
 
     this.ambientStops.push(() => {
-      const t = this.ctx?.currentTime ?? 0;
-      noiseGain.gain.setTargetAtTime(0.0001, t, 0.18);
-      humGain.gain.setTargetAtTime(0.0001, t, 0.18);
-      window.setTimeout(() => {
+      if (!this.ctx || this.ctx.state === 'closed') return;
+      const t = this.ctx.currentTime;
+      try {
+        noiseGain.gain.cancelScheduledValues(t);
+        humGain.gain.cancelScheduledValues(t);
+        noiseGain.gain.setValueAtTime(Math.max(0.0001, noiseGain.gain.value), t);
+        humGain.gain.setValueAtTime(Math.max(0.0001, humGain.gain.value), t);
+        noiseGain.gain.setTargetAtTime(0.0001, t, 0.18);
+        humGain.gain.setTargetAtTime(0.0001, t, 0.18);
+      } catch {
+        // ignore
+      }
+      const tid = window.setTimeout(() => {
         try {
           src.stop();
           hum.stop();
+          src.disconnect();
+          lp.disconnect();
+          noiseGain.disconnect();
+          hum.disconnect();
+          humFilter.disconnect();
+          humGain.disconnect();
         } catch {
           // already stopped
         }
-      }, 700);
-    });
-  }
-
-  private startCabinWind(level: number): void {
-    if (!this.ctx || !this.ambientBus || !this.noiseBuffer) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    src.loop = true;
-
-    const hp = this.ctx.createBiquadFilter();
-    hp.type = 'bandpass';
-    hp.frequency.value = 1150;
-    hp.Q.value = 1.4;
-
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(level, now + 1.2);
-    src.connect(hp).connect(gain).connect(this.ambientBus);
-    src.start(now);
-
-    this.ambientStops.push(() => {
-      const t = this.ctx?.currentTime ?? 0;
-      gain.gain.setTargetAtTime(0.0001, t, 0.18);
-      window.setTimeout(() => {
-        try {
-          src.stop();
-        } catch {
-          // ignore
-        }
-      }, 650);
-    });
-  }
-
-  private startRoadHum(level: number): void {
-    if (!this.ctx || !this.ambientBus || !this.noiseBuffer) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    src.loop = true;
-    const lp = this.ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.value = 340;
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(level, now + 1.0);
-    src.connect(lp).connect(gain).connect(this.ambientBus);
-    src.start(now);
-
-    const eng = this.ctx.createOscillator();
-    eng.type = 'triangle';
-    eng.frequency.value = 64;
-    const engGain = this.ctx.createGain();
-    engGain.gain.setValueAtTime(0.0001, now);
-    engGain.gain.linearRampToValueAtTime(level * 0.25, now + 1.0);
-    eng.connect(engGain).connect(this.ambientBus);
-    eng.start(now);
-
-    this.ambientStops.push(() => {
-      const t = this.ctx?.currentTime ?? 0;
-      gain.gain.setTargetAtTime(0.0001, t, 0.16);
-      engGain.gain.setTargetAtTime(0.0001, t, 0.16);
-      window.setTimeout(() => {
-        try {
-          src.stop();
-          eng.stop();
-        } catch {
-          // ignore
-        }
-      }, 600);
-    });
-  }
-
-  private startWinterWind(level: number): void {
-    if (!this.ctx || !this.ambientBus || !this.noiseBuffer) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    src.loop = true;
-    const bp = this.ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = 420;
-    bp.Q.value = 2.0;
-
-    const lfo = this.ctx.createOscillator();
-    const lfoGain = this.ctx.createGain();
-    lfo.frequency.value = 0.12;
-    lfoGain.gain.value = 180;
-    lfo.connect(lfoGain).connect(bp.frequency);
-
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(level, now + 1.0);
-    src.connect(bp).connect(gain).connect(this.ambientBus);
-    src.start(now);
-    lfo.start(now);
-
-    this.ambientStops.push(() => {
-      const t = this.ctx?.currentTime ?? 0;
-      gain.gain.setTargetAtTime(0.0001, t, 0.16);
-      window.setTimeout(() => {
-        try {
-          src.stop();
-          lfo.stop();
-        } catch {
-          // ignore
-        }
-      }, 600);
+      }, 720);
+      this.ambientStopTimers.push(tid);
     });
   }
 
@@ -1212,7 +1518,7 @@ export class AudioEngine {
   }
 
   private createNoiseBuffer(ctx: AudioContext, seconds: number): AudioBuffer {
-    const length = ctx.sampleRate * seconds;
+    const length = Math.floor(ctx.sampleRate * seconds);
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     let b0 = 0;
@@ -1224,6 +1530,13 @@ export class AudioEngine {
       b1 = 0.985 * b1 + white * 0.032;
       b2 = 0.95 * b2 + white * 0.048;
       data[i] = (b0 + b1 + b2 + white * 0.18) * 0.55;
+    }
+    // Crossfade end into start so looping jet/wind/crowd beds NEVER click or pop!
+    const fadeSamples = Math.min(Math.floor(ctx.sampleRate * 0.18), Math.floor(length * 0.1));
+    for (let i = 0; i < fadeSamples; i++) {
+      const k = i / fadeSamples;
+      const tailIdx = length - fadeSamples + i;
+      data[tailIdx] = data[tailIdx] * (1 - k) + data[i] * k;
     }
     return buffer;
   }
