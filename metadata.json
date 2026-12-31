@@ -1,0 +1,6 @@
+{
+  "name": "Kathmandu to Vermillion — New Year 2027",
+  "description": "A private interactive 3D cinematic New Year 2027 journey from Tribhuvan International Airport, Kathmandu, through Dubai and Chicago, to South Dakota.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
